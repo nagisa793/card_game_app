@@ -13,6 +13,10 @@ test('the entire game and all original assets are preserved in the APP build', a
   for (const [file, hash] of Object.entries(original)) {
     if (file !== 'index.html') assert.equal(output[file], hash, file);
   }
+  const sw = await readFile('www/sw.js', 'utf8');
+  const cached = JSON.parse(sw.match(/^const FILES = (.*);$/m)[1]);
+  assert(!cached.some(file => file.startsWith('./src/') || file === './assets/NotoSansJP.ttf'));
+  for (const file of ['./game.html','./index.html','./app/render-bootstrap.js','./app/fonts/duel.woff2','./assets/audio/battle-user-loop.m4a','./assets/audio/standby-user-loop.m4a']) assert(cached.includes(file), file);
   const entry = await readFile('www/index.html', 'utf8');
   assert.match(entry, /viewport-fit=cover/);
   assert.match(entry, /id="gameViewport" src="\.\/game.html"/);

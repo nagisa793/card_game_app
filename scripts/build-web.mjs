@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { inventory } from './files.mjs';
 import { createHash } from 'node:crypto';
 import { optimizeWeb } from './optimize-web.mjs';
+import { omit } from './publication-files.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const upstream = JSON.parse(await readFile(path.join(root, 'upstream.json'), 'utf8'));
@@ -40,9 +41,9 @@ await writeFile(path.join(output, 'manifest.webmanifest'), JSON.stringify({
   icons: [192, 512].map(size => ({ src: `./app/icon-${size}.png`, sizes: `${size}x${size}`, type: 'image/png', purpose: 'any' }))
 }, null, 2) + '\n');
 const builtFiles = Object.fromEntries(Object.entries(await inventory(output)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
-// The original files remain available for provenance, but the installed APP uses the subset font.
-const cached = Object.keys(builtFiles).filter(file => file !== 'assets/NotoSansJP.ttf').map(file => './' + file);
-const appRevision = createHash('sha256').update(JSON.stringify(builtFiles)).digest('hex').slice(0, 16);
+// Cache only the active runtime. Original assets remain available in the test build.
+const cached = Object.keys(builtFiles).filter(file => !omit(file)).map(file => './' + file);
+const appRevision = createHash('sha256').update('runtime-cache-v2\n'+JSON.stringify(builtFiles)).digest('hex').slice(0, 16);
 const sw = (await readFile(path.join(root, 'scripts/service-worker.template.js'), 'utf8'))
   .replace('__VERSION__', upstream.commit + '-' + appRevision).replace('__FILES__', JSON.stringify(cached));
 await writeFile(path.join(output, 'sw.js'), sw);

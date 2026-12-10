@@ -66,9 +66,11 @@ def build(source, output):
     write_json(output / 'manifest.webmanifest', manifest)
     write_json(output / 'version.json', dict(commit=metadata['commit'], webVersion=metadata['webVersion']))
     built_files = inventory(output)
-    revision = hashlib.sha256(json.dumps(built_files, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()[:16]
+    revision = hashlib.sha256(('runtime-cache-v2\n' + json.dumps(built_files, ensure_ascii=False, separators=(',', ':'))).encode()).hexdigest()[:16]
     worker = (source / 'scripts/service-worker.template.js').read_text(encoding='utf-8')
-    worker = worker.replace('__VERSION__', metadata['commit'] + '-' + revision).replace('__FILES__', json.dumps(['./' + name for name in built_files if name != 'assets/NotoSansJP.ttf'], ensure_ascii=False, separators=(',', ':')))
+    excluded = {'assets/NotoSansJP.ttf', 'assets/generate_materials.py', 'assets/limestone-real-v96.webp', 'assets/limestone.jpg', 'assets/slate-real-v96.webp', 'assets/stone-height.png'}
+    cached = ['./' + name for name in built_files if not name.startswith('src/') and name not in excluded]
+    worker = worker.replace('__VERSION__', metadata['commit'] + '-' + revision).replace('__FILES__', json.dumps(cached, ensure_ascii=False, separators=(',', ':')))
     (output / 'sw.js').write_text(worker, encoding='utf-8')
 
 

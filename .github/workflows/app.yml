@@ -101,12 +101,15 @@ jobs:
             git push origin HEAD:main
           fi
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Upload the exact tested APP web build
+      - name: Stage runtime-only public files
+        if: steps.need.outputs.build == 'true'
+        run: node scripts/stage-pages.mjs
+      - name: Upload the tested APP runtime for Pages
         if: steps.need.outputs.build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: duel-arena-app-web
-          path: www/
+          path: pages-dist/
           retention-days: 30
 
   github-pages:
