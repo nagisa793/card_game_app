@@ -22,6 +22,10 @@ for(const renderer of ['WebGL','software']) {
     await page.locator('#ownHand .card.type-character').first().tap();
     await page.locator('.boardLegalSlot').first().tap();
     await expect(page.locator('#ownBattle .slot.char')).toHaveCount(1);
+    // The engine replaces the hidden slot immediately. Both renderers bind
+    // the new card and replace the placement overlay on the next frame.
+    // Tap the actual visible card, not the outgoing placement target.
+    await expect(page.locator('#worldLabels .arenaLevelBadge')).toBeVisible();
     const point=await page.evaluate(()=>{
       const arena=window.DuelArena,slot=arena.slots.find(slot=>slot.userData.id==='ownBattle'&&slot.userData.index===0);
       const p=slot.position.clone();p.y=.5;p.project(arena.camera);
