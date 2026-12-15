@@ -3,7 +3,7 @@ const {JSDOM}=require('jsdom'),fs=require('fs'),path=require('path'),assert=requ
 const root=path.resolve(__dirname,'../www');
 const dom=new JSDOM(fs.readFileSync(root+'/game.html','utf8'),{runScripts:'outside-only',url:'https://test.invalid'}),w=dom.window,d=w.document;
 w.requestAnimationFrame=()=>0;w.confirm=()=>true;w.HTMLElement.prototype.scrollIntoView=function(){};
-const api=['newPlayer','card','cardDisplayName','choice','clearChoice','render','runComStep','comStandbyStep','startGame','comResponsePlan','consumeResponse','finishResponsePlay','resolveNextEffect','finishAttack','resolvePeekSelection','acknowledgePeek','beginResolution','applyQueuedEffect','declareAttack','resolveAttack','resolveTieVictim','attackPass','resolvePenalty','resolveTurnDraw','completeHumanTacticSelection','autoSelectOpeningTactics','activateExpansion','useExpansionTarget','specialSummon','beginReinforcement','revealReinforcement','chooseReinforcement','resolveDrawTwo','resolveDefensePrep','responseCanActivate','validResponsePayload','finishStandby','comActionPending','captureSnapshot','openTacticSlotIndexes','beginTurn','recordHistory','undoOne','redoOne'];
+const api=['newPlayer','card','cardDisplayName','choice','clearChoice','render','runComStep','comStandbyStep','startGame','comOpeningOrder','comChooseAttack','comChooseResponse','comBattleContext','comProject','attackTotal','comResponsePlan','consumeResponse','finishResponsePlay','resolveNextEffect','finishAttack','resolvePeekSelection','acknowledgePeek','beginResolution','applyQueuedEffect','declareAttack','resolveAttack','resolveTieVictim','attackPass','resolvePenalty','resolveTurnDraw','completeHumanTacticSelection','autoSelectOpeningTactics','activateExpansion','useExpansionTarget','specialSummon','beginReinforcement','revealReinforcement','chooseReinforcement','resolveDrawTwo','resolveDefensePrep','responseCanActivate','validResponsePayload','finishStandby','comActionPending','captureSnapshot','openTacticSlotIndexes','beginTurn','recordHistory','undoOne','redoOne'];
 let src=fs.readFileSync(root+'/src/engine.js','utf8').replace("var game = null;","var game = null;var testBulk=false;")
 .replace('function render(){','function render(){if(testBulk)return;')
 .replace('function log(text, cls){','function log(text, cls){if(testBulk)return;')
@@ -133,6 +133,107 @@ for(const [mode,actorKey] of [['com','A']])for(const kind of ['revive','reviveFr
 console.log('PASS UI: battle targets, hand selection and retreat visuals for both players');
 // Every trap/tactic effect, with independent expected state changes.
 t.bulk(true);
+// Policy regressions. Exercise the same code as the spectator and human
+// modes; only the test harness gets access to the decision functions.
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.B.battleArea=[];
+  g.A.battleArea=[character(1001,1,0),character(1002,1,1)];
+  const opening=()=>Array.from(t.comOpeningOrder(g.B).slice(0,7),x=>x.kind);
+  const swarm=opening();
+  assert(swarm.includes('lastStand')&&swarm.includes('debuffAll1'));
+  assert(!swarm.includes('namedShift'));
+  g.A.battleArea=[character(1001,3,0)];
+  assert(!opening().includes('lastStand'),'no opening anti-swarm specialist against a lone unit');
+  g.A.trapZone=[t.card('trap',{kind:'splitAttack',zoneSlot:0}),t.card('trap',{kind:'skipAttack',zoneSlot:1})];
+  assert(opening().includes('negateTrap'));
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.B.battleArea[0].level=3;
+  g.B.tacticHand=[t.card('tactic',{kind:'buff1'})];
+  g.attack.consecutivePasses=1;
+  assert.equal(t.comChooseResponse(),null,'hold a buff when passing wins');
+  g.B.battleArea[0].level=1;
+  g.B.battleArea[1].level=3;
+  g.B.tacticHand=[t.card('tactic',{kind:'redirect'})];
+  const action=t.comChooseResponse();
+  assert.equal(action.kind,'redirect');
+  assert.equal(action.payload.targetUid,2002);
+}
+{
+  // A is attacking the weaker unit. B has redirected to the stronger one.
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.responseActorKey='A';
+  g.B.battleArea[0].level=1;
+  g.B.battleArea[1].level=3;
+  g.attack.chainHistory=[entry('redirect','B',{targetUid:2002})];
+  g.A.tacticHand=[t.card('tactic',{kind:'namedShift',targetName:'unit1001'})];
+  const ctx=t.comBattleContext(), state=t.captureSnapshot();
+  const pick=t.comChooseResponse();
+  assert.equal(pick.kind,'namedShift');
+  assert.equal(t.comProject(ctx).defense,3);
+  assert.equal(t.comProject(ctx,[pick]).attack,4);
+  assert.equal(t.captureSnapshot(),state,'lookahead leaves the match unchanged');
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.A.battleArea[0].level=1;
+  g.B.battleArea[0].level=1;
+  g.attack.chainHistory=[{...entry('removePower1','A',{targetUid:2001}),src:'trap'}];
+  g.B.tacticHand=[t.card('tactic',{kind:'negateTrap'})];
+  const ctx=t.comBattleContext();
+  assert.equal(t.comProject(ctx).failed,true);
+  const pick=t.comChooseResponse();
+  assert.equal(pick.kind,'negateTrap');
+  assert.equal(t.comProject(ctx,[pick]).failed,false);
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.A.battleArea[0].level=4;
+  g.B.tacticHand=[t.card('tactic',{kind:'buff1',chain:true}),t.card('tactic',{kind:'debuff1'})];
+  g.B.tacticDrawPool=[t.card('tactic',{kind:'peek2'})];
+  const start=t.comChooseResponse();
+  assert.equal(start.kind,'debuff1','use an ordinary card to open a two-card answer');
+  t.runComStep();
+  assert.equal(g.state,'chain');
+  assert.equal(t.comChooseResponse().kind,'buff1');
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.state='chain';
+  g.B.trapZone=[t.card('trap',{kind:'forceEnd',chain:true,zoneSlot:0})];
+  g.B.battleArea[0].level=3;
+  g.A.tacticHand=[t.card('tactic',{kind:'debuff1'})];
+  assert.equal(t.comChooseResponse().kind,'forceEnd');
+  g.B.battleArea[0].level=1;
+  assert.equal(t.comChooseResponse(),null,'do not end a losing battle early');
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.B.tacticHand=[t.card('tactic',{kind:'buff1'}),t.card('tactic',{kind:'debuff1'})];
+  // Trap identities, the private hand and the deck order must not be read.
+  const hidden={get kind(){throw Error('hidden card leak');},get name(){throw Error('hidden name leak');}};
+  g.A.trapZone=[{cid:881,zoneSlot:1,get kind(){throw Error('face-down trap leak');}}];
+  g.A.tacticHand=[hidden,hidden];g.A.mainHand=[hidden];g.A.tacticDrawPool=[hidden];
+  g.B.tacticDrawPool=[hidden];
+  t.comOpeningOrder(g.B);
+  t.comChooseResponse();
+  g.attack=null;
+  t.comChooseAttack(g.B);
+}
+{
+  const g=scenario();g.A.tacticDrawPool=[t.card('tactic',{kind:'buff1'})];
+  g.attack=null;g.state='standby';g.standbyKey='B';
+  g.B.mainHand=[t.card('exp',{kind:'draw2discard2'}),t.card('trap',{kind:'splitAttack'}),
+    t.card('trap',{kind:'lockZone'}),t.card('exp',{kind:'rapidGrowth'})];
+  t.comStandbyStep();
+  assert.equal(g.B.tempPlayed[0].kind,'draw2discard2');
+  t.comStandbyStep();
+  assert(g.B.mainHand.some(c=>c.kind==='rapidGrowth'));
+}
+console.log('PASS COM strategy: matchup, redirection, hold, counter, combo, hidden cards, exchange');
+
 let targeted=0;function effect(kind,setup,verify,payload={},actor='B'){const g=scenario();setup?.(g);const e=entry(kind,actor,payload);if(kind==='namedShift')e.targetName='unit2001';t.applyQueuedEffect(e);verify(g);targeted++;}
 effect('buff1',null,g=>assert.equal(g.attack.mods[2001],1),{targetUid:2001});
 effect('debuff1',null,g=>assert.equal(g.attack.mods[1001],-1),{targetUid:1001});
@@ -231,7 +332,24 @@ for(const count of [1,2,3]){const g=scenario();g.state='attackDeclare';g.turnKey
 console.log(`PASS targeted: ${targeted} card/legality cases, ${battles} combat cases`);
 // 500 seeded COM games. Human side is automated by a legal-choice driver;
 // COM uses its actual production decision policy. Rendering is omitted in this batch only.
-function invariant(g,seed,step){for(const key of ['A','B']){const p=g[key],zones=['mainDeck','mainHand','tacticDeck','tacticDrawPool','tacticHand','battleArea','trapZone','tempPlayed','retreat','exclusion'];const all=zones.flatMap(z=>p[z]);assert.equal(all.length,60,`conservation ${seed}/${step}/${key}`);assert.equal(all.filter(x=>x.type==='tactic').length,20);const ids=all.filter(x=>x.cid!=null).map(x=>x.cid);assert.equal(new Set(ids).size,ids.length,'duplicate card');assert(p.battleArea.length<=5);assert.equal(new Set(p.battleArea.map(x=>x.battleSlot)).size,p.battleArea.length);assert(p.trapZone.length+p.tempPlayed.length+p.lockedSlotIndexes.length<=5);assert.equal(new Set(p.trapZone.concat(p.tempPlayed).map(x=>x.zoneSlot)).size,p.trapZone.length+p.tempPlayed.length);if(g.state==='turnDraw')for(const c of p.battleArea)assert(c.level>0&&c.level<=5);}}
+// Compare projections made before the first effect with the production
+// resolver after the last one. Keep this instrumentation out of the game.
+const forecasts=new WeakMap();
+let resolvedChecks=0;
+function invariant(g,seed,step){
+  if(g.state==='resolving'){
+    const a=g.attack;
+    if(!forecasts.has(a)&&a.resolutionIndex===a.chainHistory.length-1){
+      forecasts.set(a,t.comProject(t.comBattleContext()));
+    }
+    if(a.resolutionIndex<0&&forecasts.has(a)){
+      const f=forecasts.get(a);
+      assert.equal(f.attack,t.attackTotal(a.attackerKey),'attack projection '+seed);
+      assert.equal(f.defense,t.attackTotal(a.defenderKey),'defense projection '+seed);
+      resolvedChecks++;
+    }
+  }
+for(const key of ['A','B']){const p=g[key],zones=['mainDeck','mainHand','tacticDeck','tacticDrawPool','tacticHand','battleArea','trapZone','tempPlayed','retreat','exclusion'];const all=zones.flatMap(z=>p[z]);assert.equal(all.length,60,`conservation ${seed}/${step}/${key}`);assert.equal(all.filter(x=>x.type==='tactic').length,20);const ids=all.filter(x=>x.cid!=null).map(x=>x.cid);assert.equal(new Set(ids).size,ids.length,'duplicate card');assert(p.battleArea.length<=5);assert.equal(new Set(p.battleArea.map(x=>x.battleSlot)).size,p.battleArea.length);assert(p.trapZone.length+p.tempPlayed.length+p.lockedSlotIndexes.length<=5);assert.equal(new Set(p.trapZone.concat(p.tempPlayed).map(x=>x.zoneSlot)).size,p.trapZone.length+p.tempPlayed.length);if(g.state==='turnDraw')for(const c of p.battleArea)assert(c.level>0&&c.level<=5);}}
 let totalSteps=0,maxSteps=0,scouts=0;
 for(let seed=1;seed<=500;seed++){let rng=seed;w.Math.random=()=>((rng=(Math.imul(rng,1664525)+1013904223)>>>0)/4294967296);w.openingSelectionTrace=[];t.reset();t.startGame('com',seed%2?'A':'B');let step=0;
  for(;step<2000;step++){const g=t.get();if(['gameOver','matchOver'].includes(g.state))break;
@@ -279,5 +397,6 @@ w.openingSelectionTrace=null;
 console.log('PASS spectator setup order: second selects before opening draw, first after both fields');
 // COM spectators: both sides advance automatically through reinforcement choices and resolution.
 for(let seed=1;seed<=100;seed++){let rng=seed+9000;w.Math.random=()=>((rng=(Math.imul(rng,1664525)+1013904223)>>>0)/4294967296);t.reset();t.startGame('auto',seed%2?'A':'B');let step=0;for(;step<2000;step++){const g=t.get();if(['gameOver','matchOver'].includes(g.state))break;t.runComStep();invariant(t.get(),'auto'+seed,step);}assert(step<2000,`auto mode stalled seed ${seed}, ${t.get().state}`);}console.log('PASS 100/100 COM spectator games');
-const report={games:500,totalSteps,maxSteps,humanScoutSelections:scouts,targetedCardCases:targeted,combatCases:battles,effectCoverage:w.effectCoverage};
+assert(resolvedChecks>500);
+const report={resolvedChecks,games:500,totalSteps,maxSteps,humanScoutSelections:scouts,targetedCardCases:targeted,combatCases:battles,effectCoverage:w.effectCoverage};
 console.log(JSON.stringify(report,null,2));dom.window.close();

@@ -1258,32 +1258,59 @@ function confirmMulligan(){
   if(requireOpeningHandConfirmation(p)) return;
   render();
 }
-function drawOpeningTactics(p){
-  // In COM spectator mode, the second player selects before seeing their own opening hand.
-  // Both players can base this choice on the battle areas already visible to them.
-  var publicBoardOnly=game.mode==='auto'||(game.mode==='com'&&p===game.B);
-  var likelyCharacters=p.battleArea.concat(publicBoardOnly?[]:p.mainHand.filter(function(c){return c.type==='character';}));
-  var visibleOpponent=publicBoardOnly?other(p).battleArea:[];
-  var named=new Set(likelyCharacters.map(function(c){return c.name;}));
-  var priority={buff1:110,debuff1:108,buffAll1:98,debuffAll1:97,negateTrap:95,supportDefense:86,redirect:83,drawTactic2:78,revive:70,lastStand:65,strategyShift:62,recycle:50,peek2:35};
-  var ranked=p.tacticDeck.slice().sort(function(a,b){
-    function value(c){
-      if(c.kind==='namedShift')return named.has(c.targetName)?115:32;
-      var score=priority[c.kind]||55;
-      if(c.kind==='supportDefense'&&likelyCharacters.length<2)score=45;
-      if(c.kind==='lastStand'&&likelyCharacters.length===1)score=90;
-      if(c.kind==='revive'&&!p.retreat.length)score=55;
-      if(publicBoardOnly){
-        if(c.kind==='debuffAll1'&&visibleOpponent.length>=2)score+=6;
-        if(c.kind==='debuff1'&&visibleOpponent.length)score+=4;
-        if(c.kind==='redirect'&&visibleOpponent.length>=2)score+=4;
-        if(c.kind==='buffAll1'&&likelyCharacters.length>=2)score+=5;
+// Keep the second player blind to their initial draw. The first player
+// can build around units and traps already placed on both sides.
+function comOpeningOrder(p){
+  const enemy=other(p), units=p.battleArea, opposing=enemy.battleArea;
+  const count=openingTacticCount(p);
+  const max=xs=>Math.max(0,...xs.map(c=>c.level));
+  const high=max(units), threat=max(opposing), traps=enemy.trapZone.length;
+  const support=units.length>=2, swarm=opposing.length>=2;
+  const multiple=swarm && (threat===1 || opposing.filter(x=>x.level===1).length>=2);
+  const canRedirect=support && units.some(c=>c.level<high);
+  const ownTrap=kind=>p.trapZone.some(c=>c.kind===kind);
+  const chosen=[], pool=p.tacticDeck.slice();
+  function value(c){
+    const kind=c.kind, same=chosen.filter(x=>x.kind===kind).length;
+    const has=k=>chosen.some(x=>x.kind===k);
+    switch(kind){
+      case 'namedShift': {
+        const matching=units.filter(x=>x.name===c.targetName);
+        if(!matching.length)return -100;
+        // Avoid a hand that dies with the board. Prefer our anchor or a name
+        // shared by several units, with at least one flexible combat trick.
+        return same>=3 ? 112 : 140+3*max(matching)+5*(matching.length-1)-same*5;
       }
-      if(c.chain)score+=9;
-      return score;
+      case 'buff1': return c.chain ? (ownTrap('forceEnd')?131:123) : 110-6*same;
+      case 'debuff1': return 109+(threat>1?5:0)-9*same;
+      case 'debuffAll1': return multiple ? 132 : swarm?115:100;
+      case 'buffAll1': return (units.length>=2 && high<=threat)?114:110;
+      case 'lastStand': return multiple ? (threat===1?134:threat>=3?98:111) : swarm?98:0;
+      case 'redirect': return canRedirect ? 119+5*(high-1) : (swarm?120:18);
+      case 'negateTrap': return traps ? 101+Math.min(3,traps)*10 : 0;
+      case 'revive': return ownTrap('reviveFromRetreat')?78:units.length===1?45:threat>=3?113:104;
+      case 'supportDefense': return support?92:40;
+      case 'recycle': return (has('namedShift')||has('lastStand'))&&units.length>=3?103:81;
+      case 'drawTactic2':
+        // Prefer refill if our five cards must cover a long battle.
+        if(p.trapZone.length>=3)return 71;
+        if(!units.length)return 133;
+        return support && opposing.length>=3 ? 139 : 95;
+      case 'strategyShift': return 75;
+      case 'peek2': return 57;
+      default: return 0;
     }
-    return value(b)-value(a);
-  });
+  }
+  while(chosen.length<count && pool.length){
+    // The shuffled pool breaks equal scores without perturbing future draws.
+    let index=0, best=-Infinity;
+    pool.forEach((c,i)=>{const score=value(c);if(score>best){best=score;index=i;}});
+    chosen.push(pool.splice(index,1)[0]);
+  }
+  return chosen.concat(pool);
+}
+function drawOpeningTactics(p){
+  var ranked=comOpeningOrder(p);
   p.tacticHand=ranked.slice(0,openingTacticCount(p));
   var selected=new Set(p.tacticHand.map(function(c){return c.cid;}));
   p.tacticDrawPool=shuffle(p.tacticDeck.filter(function(c){return !selected.has(c.cid);}));
@@ -1462,108 +1489,257 @@ function discardStandbyCard(p,c){
   if(removed){sendToRetreat(p,removed);log(p.name+'：'+label(removed)+'を使用せず捨てた');}
   clearChoice();
 }
+// Estimate the opportunity cost of keeping a trap face down. It occupies
+// a slot even after activation, until this entire battle has ended.
+function comTrapValue(c,p){
+  const op=other(p), foes=op.battleArea, n=p.battleArea.length;
+  const max=Math.max(0,...p.battleArea.map(x=>x.level));
+  switch(c.kind){
+    case 'removePower1': return 99;
+    case 'levelDown': return 94;
+    case 'forceEnd': return 84;
+    case 'reviveFromRetreat': return n===1&&!p.retreat.some(x=>x.name)?18:89;
+    case 'skipAttack': return (!foes.length?n<4:n<foes.length)?65:28;
+    case 'lockZone': return op.trapZone.length>=3?63:34;
+    case 'splitAttack': return (max>=2 && (!foes.length||foes.length>=3))?42:6;
+    default: return 20;
+  }
+}
+function comKeepTrap(c,p){
+  const quality=comTrapValue(c,p);
+  const held=p.trapZone.length;
+  return quality>=(held===0?20:held===1?52:held===2?85:Infinity);
+}
+function comSummonValue(c,p){
+  const duplicates=p.battleArea.filter(x=>x.name===c.name).length;
+  const synergy=p.tacticHand.some(x=>x.kind==='namedShift'&&x.targetName===c.name);
+  return (synergy?5:0)-duplicates*2;
+}
+function comUpgradeTarget(p,expansion){
+  const enemyHigh=Math.max(1,...other(p).battleArea.map(x=>x.level));
+  const boost=expansion.kind==='rapidGrowth'?2:1;
+  let best=null, value=-Infinity;
+  for(const c of p.battleArea){
+    if(boost===1 && c.level>=3)continue;
+    const newLevel=c.level+boost;
+    const crosses=c.level<=enemyHigh && newLevel>enemyHigh;
+    const support=p.tacticHand.some(x=>x.kind==='namedShift'&&x.targetName===c.name);
+    // Protect an ace from combined attacks. Against a developed field first
+    // reach a winning breakpoint, then make a second attacker viable.
+    const score=(crosses?4:0)+Math.min(3,c.level)*5+(support?1:0)
+      +(newLevel>other(p).battleArea.reduce((n,x)=>n+x.level,0)?1:0);
+    if(score>value){value=score;best=c;}
+  }
+  return best;
+}
+function comExchange(p,hand){
+  // Reserve the first five bodies and usable growth cards. Replace surplus
+  // summons, weak traps or a second exchange while the hand is still full.
+  let room=5-p.battleArea.length;
+  const scored=hand.map(c=>{
+    let keep=0;
+    if(c.type==='character'||c.kind==='summon'||c.kind==='summonShuffleDraw'){
+      if(room-->0)keep=93;
+    }else if(c.type==='trap')keep=comTrapValue(c,p);
+    else if(c.kind==='growth'||c.kind==='rapidGrowth')keep=99;
+    else if(c.kind==='draw1')keep=90;
+    else if(c.kind==='defensePrep')keep=43;
+    return {c,keep};
+  }).sort((a,b)=>a.keep-b.keep);
+  return scored.length>=2 && scored[1].keep<=65 ? scored.slice(0,2).map(x=>x.c) : [];
+}
 function comStandbyStep(){
-  var p=playerByKey(game.standbyKey);
-  if(choice().expansionActivated){
-    var active=findCard(p.tempPlayed,choice().standbyCard),target,deckChar,topTrap,others;
+  const p=playerByKey(game.standbyKey), state=choice();
+  if(state.expansionActivated){
+    const active=findCard(p.tempPlayed,state.standbyCard);
     if(!active){clearChoice();return;}
     if(active.kind==='summonShuffleDraw'){
-      var offer=choice().reinforcement;
+      const offer=state.reinforcement;
       if(!offer){beginReinforcement(p,active);return;}
       if(offer.stage==='pick'){
-        var names=new Set();offer.ids=[];
-        shuffle(p.mainDeck.filter(function(x){if(x.type!=='character'||names.has(x.name))return false;names.add(x.name);return true;})).slice(0,3).forEach(function(x){offer.ids.push(x.cid);});
+        const options=new Map();
+        for(const c of p.mainDeck)if(c.type==='character')options.set(c.name,c);
+        offer.ids=Array.from(options.values()).sort((a,b)=>comSummonValue(b,p)-comSummonValue(a,p))
+          .slice(0,3).map(c=>c.cid);
         revealReinforcement(p);return;
       }
       if(offer.stage==='reveal'){offer.stage='choose';return;}
       if(offer.stage==='choose'){
+        // The other player is picking a face-down card. Never inspect its identity.
         chooseReinforcement(Math.floor(Math.random()*offer.ids.length));return;
       }
       if(offer.stage==='slot'){
-        var open=openBattleSlotIndexes(p,false);
-        if(open.length)specialSummon(p,active,choice().summonDeckCid,open[0]);else consumeStandbyCard(p,active);
+        const open=openBattleSlotIndexes(p,false);
+        if(open.length)specialSummon(p,active,state.summonDeckCid,open[0]);
+        else consumeStandbyCard(p,active);
         return;
       }
     }else if(active.kind==='summon'){
-      deckChar=p.mainDeck.find(function(x){return x.type==='character';});
-      var battleSlot=openBattleSlotIndexes(p,false)[0];
-      if(deckChar&&battleSlot!=null)specialSummon(p,active,deckChar.cid,battleSlot);
+      const card=p.mainDeck.filter(c=>c.type==='character')
+        .sort((a,b)=>comSummonValue(b,p)-comSummonValue(a,p))[0];
+      const slot=openBattleSlotIndexes(p,false)[0];
+      if(card&&slot!=null)specialSummon(p,active,card.cid,slot);
       else finishExpansionAfterSummon(p,active);
     }else if(active.kind==='growth'||active.kind==='rapidGrowth'){
-      target=p.battleArea.filter(function(ch){return active.kind==='rapidGrowth'||ch.level<3;}).sort(function(a,b){return a.level-b.level;})[0];
-      if(target)useExpansionTarget(p,active,target.uid);else consumeStandbyCard(p,active);
+      const target=comUpgradeTarget(p,active);
+      if(target)useExpansionTarget(p,active,target.uid);
+      else consumeStandbyCard(p,active);
     }else if(active.kind==='defensePrep'){
-      topTrap=p.mainDeck.slice(0,3).find(function(x){return x.type==='trap';});
-      resolveDefensePrep(p,active,topTrap&&tacticSlotsOpen(p)>0?topTrap.cid:null);
+      const trap=p.mainDeck.slice(0,3).filter(c=>c.type==='trap'&&comKeepTrap(c,p))
+        .sort((a,b)=>comTrapValue(b,p)-comTrapValue(a,p))[0];
+      resolveDefensePrep(p,active,trap?.cid??null);
     }else if(active.kind==='draw2discard2'){
-      others=p.mainHand.slice().sort(function(a,b){return comDiscardPriority(b,p)-comDiscardPriority(a,p);}).slice(0,2);
-      if(others.length===2){choice().discard=new Set(others.map(function(x){return x.cid;}));resolveDrawTwo(p,active);}
+      const pair=comExchange(p,p.mainHand);
+      if(pair.length===2){state.discard=new Set(pair.map(c=>c.cid));resolveDrawTwo(p,active);}
       else consumeStandbyCard(p,active);
     }else if(active.kind==='draw1')resolveDrawOne(p,active);
     else consumeStandbyCard(p,active);
     return;
   }
   if(!p.mainHand.length){finishStandby();return;}
-  var ordered=cardsInTypeOrder(p.mainHand),c;
-  c=ordered.find(function(x){return x.type==='character' && p.battleArea.length<5;});
-  if(c){prepareComStandbyChoice(c);summonCharacter(p,c,openBattleSlotIndexes(p,false)[0]);return;}
-  c=ordered.find(function(x){return x.type==='exp' && x.kind==='summon' && p.battleArea.length<5 && p.mainDeck.some(function(d){return d.type==='character';}) && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  c=ordered.find(function(x){return x.type==='exp' && x.kind==='summonShuffleDraw' && p.battleArea.length<5 && new Set(p.mainDeck.filter(function(d){return d.type==='character';}).map(function(d){return d.name;})).size>=3 && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  c=ordered.find(function(x){return x.type==='exp' && (x.kind==='growth'||x.kind==='rapidGrowth') && p.battleArea.some(function(ch){return x.kind==='rapidGrowth'||ch.level<3;}) && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  c=ordered.find(function(x){return x.type==='trap' && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);setTrap(p,c);return;}
-  c=ordered.find(function(x){return x.type==='exp' && x.kind==='defensePrep' && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  c=ordered.find(function(x){return x.type==='exp' && x.kind==='draw2discard2' && p.mainHand.length>=3 && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  c=ordered.find(function(x){return x.type==='exp' && x.kind==='draw1' && tacticSlotsOpen(p)>0;});
-  if(c){prepareComStandbyChoice(c);activateExpansion(p,c,firstOpenTacticSlot(p),true);return;}
-  discardStandbyCard(p,ordered[0]);
+  const hand=p.mainHand, slot=firstOpenTacticSlot(p);
+  const exp=kind=>hand.find(c=>c.type==='exp'&&c.kind===kind);
+  function play(c){prepareComStandbyChoice(c);activateExpansion(p,c,slot,true);}
+  if(slot!=null && exp('draw1')){play(exp('draw1'));return;}
+  const unit=hand.find(c=>c.type==='character');
+  if(unit && p.battleArea.length<5){
+    prepareComStandbyChoice(unit);summonCharacter(p,unit,openBattleSlotIndexes(p,false)[0]);return;
+  }
+  if(slot!=null){
+    const swap=exp('draw2discard2');
+    if(swap && comExchange(p,hand.filter(c=>c!==swap)).length===2){play(swap);return;}
+    if(p.battleArea.length<5){
+      if(exp('summon')){play(exp('summon'));return;}
+      if(exp('summonShuffleDraw')){play(exp('summonShuffleDraw'));return;}
+    }
+    // Ordinary growth has a cap, so resolve it before the +2 expansion.
+    for(const kind of ['growth','rapidGrowth']){
+      const boost=exp(kind);
+      if(boost && comUpgradeTarget(p,boost)){play(boost);return;}
+    }
+    const trap=hand.filter(c=>c.type==='trap'&&comKeepTrap(c,p))
+      .sort((a,b)=>comTrapValue(b,p)-comTrapValue(a,p))[0];
+    if(trap && comTrapValue(trap,p)>=84){prepareComStandbyChoice(trap);setTrap(p,trap);return;}
+    if(exp('defensePrep')&&p.trapZone.length<3){play(exp('defensePrep'));return;}
+    if(trap){prepareComStandbyChoice(trap);setTrap(p,trap);return;}
+  }
+  discardStandbyCard(p,hand[0]);
 }
-function comDiscardPriority(c,p){
-  if(c.type==='character') return p.battleArea.length>=5?100:15;
-  if(c.type==='trap') return tacticSlotsOpen(p)<=0?90:25;
-  if(c.kind==='growth'||c.kind==='rapidGrowth') return p.battleArea.some(function(x){return c.kind==='rapidGrowth'||x.level<3;})?20:85;
-  if(c.kind==='summon'||c.kind==='summonShuffleDraw') return p.battleArea.length>=5?80:20;
-  return 35;
+
+function comKnown(p){
+  return p.comIntel||[];
+}
+// An exposed card leaves our scouting notes when played or returned. Notes
+// live in the game snapshot, so undo cannot reveal cards from a future turn.
+function comForget(p,cid){
+  if(p.comIntel)p.comIntel=p.comIntel.filter(c=>c.cid!==cid);
+}
+function comThreat(p,attackers,target){
+  const op=other(p), n=attackers.length, atk=game.attack;
+  const spent=atk?atk.chainHistory.filter(e=>e.actorKey===playerKey(op)&&e.src==='trap').length:0;
+  const hidden=Math.max(0,op.trapZone.length-spent);
+  const spaces=Math.max(0,5-op.lockedSlotIndexes.length-op.trapZone.length-op.tempPlayed.length);
+  const known=comKnown(p), unseen=Math.max(0,op.tacticHand.length-known.length);
+  const publicCards=op.retreat.concat(op.exclusion,op.tempPlayed);
+  const gone=k=>publicCards.some(x=>x.kind===k);
+  const recalled=k=>known.some(x=>x.kind===k);
+  const many=n>1, defending=target && op.battleArea.includes(target);
+  const canRespond=spaces>0&&op.tacticHand.length>0;
+  let threat=hidden*.32;
+  if(n>=3 && defending && hidden)threat+=.48;
+  if(canRespond){
+    threat+=Math.min(spaces,unseen)*.22;
+    if(many && !gone('debuffAll1') && defending)
+      threat+=(recalled('debuffAll1')?1.2:unseen ? .48:0)*(n-1);
+    if(many && !gone('lastStand') && defending)
+      threat+=recalled('lastStand')?1.6:unseen ? .52:0;
+    if(defending && op.battleArea.some(c=>c.level>target.level) && !gone('redirect'))
+      threat+=recalled('redirect')?1.5:unseen ? .36:0;
+    for(const c of known){
+      if(c.kind==='namedShift' && (defending?[target]:attackers).some(x=>x.name===c.targetName))threat+=1.5;
+      if(['buff1','debuff1','buffAll1'].includes(c.kind))threat+=.72;
+    }
+  }
+  return {threat,canRespond:canRespond||hidden>0,hidden,spaces};
+}
+function comUnitWorth(c,level=c.level){
+  return level<=0?0:1.1*level+.65+.23*Math.max(0,level-1);
+}
+function comAttackSupport(p,group,slots){
+  let boosts=[], starter=false;
+  for(const c of p.tacticHand){
+    let power=0;
+    if(c.kind==='namedShift' && group.some(x=>x.name===c.targetName))power=2;
+    if(c.kind==='buffAll1')power=group.length;
+    if(c.kind==='buff1'||c.kind==='debuff1'||c.kind==='debuffAll1')power=1;
+    if(power){boosts.push(power);if(!c.chain)starter=true;}
+  }
+  let traps=0;
+  for(const c of p.trapZone){
+    if(c.kind==='levelDown'||c.kind==='removePower1')traps++;
+    if(!c.chain)starter=true;
+  }
+  if(!starter)return 0;
+  return traps+boosts.sort((a,b)=>b-a).slice(0,slots).reduce((a,b)=>a+b,0);
+}
+function comChooseAttack(p){
+  const op=other(p), board=p.battleArea, slots=tacticSlotsOpen(p);
+  const freePass=p.attackPassCount===0;
+  const canDraw=p.tacticHand.length<=3 && p.tacticDrawPool.length>0;
+  const finisher=p.trapZone.some(c=>c.kind==='forceEnd');
+  const hasRevive=p.trapZone.concat(p.tacticHand).some(c=>c.kind==='revive'||c.kind==='reviveFromRetreat');
+  let best=null;
+  // Enumerate all legal subsets. The defender chooses the casualty on a
+  // multi-unit tie, and a lost attack costs every participating unit.
+  for(const target of op.battleArea){
+    for(let mask=1;mask<(1<<board.length);mask++){
+      const group=board.filter((_,i)=>mask&(1<<i));
+      const total=group.reduce((sum,x)=>sum+x.level,0);
+      const lead=total-target.level, multi=group.length>1;
+      if(multi&&lead>1)continue;
+      const risk=comThreat(p,group,target);
+      const supply=comAttackSupport(p,group,slots);
+      const atRisk=group.reduce((sum,x)=>sum+comUnitWorth(x),0);
+      const strongest=Math.max(...group.map(x=>comUnitWorth(x)));
+      const swing=lead+Math.min(4,supply)*.57-risk.threat;
+      const odds=1/(1+Math.exp(-1.48*(swing-.24)));
+      const win=comUnitWorth(target)+(op.battleArea.length===1?5:0);
+      const loss=atRisk+(group.length===board.length?4:0);
+      let score=win*odds-loss*(1-odds);
+      if(lead===0){
+        const trade=1.15-(multi?strongest:group[0].level===1?1.75:1.15);
+        score=score*.73+trade*.27;
+      }
+      if(lead+supply<0)score=-loss;
+      if(lead>0 && !risk.canRespond)score=win;
+      if(lead>0 && finisher && supply>0)score+=.7;
+      if(multi)score-=.08*(group.length-1);
+      if(hasRevive && group.length===1 && board.length>1 && total===1)score+=.28;
+      if(lead<0)score-=.32*(-lead);
+      // Prefer clean attacks over costly exchanges and spend fewer cards.
+      score+=Math.min(2,lead)*.19+(lead>0 ? .38:0);
+      if(!best||score>best.score)best={score,group,target,lead,supply};
+    }
+  }
+  if(!best)return null;
+  const threshold=freePass?(canDraw?-2.7:-3.3):-4.1-p.attackPassCount*.8;
+  // A free pass can buy a draw, but repeated passes have escalating penalties.
+  if(best.score<threshold && !op.skipNextAttack &&
+     (freePass||canDraw||best.lead+best.supply<0) &&
+     (freePass||p.tacticHand.length+p.trapZone.length>0))return null;
+  return best;
 }
 function comDeclareAttack(){
-  var p=playerByKey(game.turnKey),op=other(p),best=null,n=p.battleArea.length;
-  if(!n || !op.battleArea.length){attackPass();return;}
-  var possibleBoost=p.tacticHand.some(function(c){return c.kind==='buff1'||c.kind==='debuff1'||c.kind==='buffAll1'||c.kind==='debuffAll1'||c.kind==='namedShift';});
-  op.battleArea.forEach(function(target){
-    for(var mask=1;mask<(1<<n);mask++){
-      var attackers=[],sum=0;
-      for(var i=0;i<n;i++) if(mask&(1<<i)){attackers.push(p.battleArea[i]);sum+=p.battleArea[i].level;}
-      if(attackers.length>1 && sum>target.level+1) continue;
-      var score;
-      if(sum<target.level&&!possibleBoost)continue;
-      if(sum>target.level) score=140+target.level*8-(sum-target.level)*8-attackers.length*8;
-      else if(sum===target.level && attackers.length===1) score=65+target.level*4;
-      else if(sum===target.level) score=48+target.level*3-attackers.length*2;
-      else score=35+target.level*4-(target.level-sum)*8-attackers.length*3;
-      score+=Math.random()*2;
-      if(!best || score>best.score) best={score:score,target:target,attackers:attackers};
-    }
-  });
-  if(!best){attackPass();return;}
+  const pick=comChooseAttack(playerByKey(game.turnKey));
+  if(!pick){attackPass();return;}
   clearChoice();
-  choice().attackers=new Set(best.attackers.map(function(x){return x.uid;}));
-  choice().targetUid=best.target.uid;
+  choice().attackers=new Set(pick.group.map(c=>c.uid));
+  choice().targetUid=pick.target.uid;
   declareAttack();
 }
 function currentBattlePower(ch){
   var base=ch.level==null?1:ch.level;
   return Math.max(0,base+((game.attack&&game.attack.mods[ch.uid])||0));
-}
-function strongestCharacter(list){
-  return (list||[]).slice().sort(function(a,b){return currentBattlePower(b)-currentBattlePower(a);})[0]||null;
-}
-function weakestCharacter(list){
-  return (list||[]).slice().sort(function(a,b){return currentBattlePower(a)-currentBattlePower(b);})[0]||null;
 }
 function comReservedTacticCids(actor){
   var reserved=new Set();
@@ -1575,137 +1751,373 @@ function comReservedTacticCids(actor){
   });
   return reserved;
 }
-function comReservedReviveTargetUids(actor){
-  if(!game) return new Set();
-  return reservedReviveTargetUids(actor);
+// Pure combat projection. Indices are local to this battle. No live cards,
+// RNG, timers, logs or hidden opponent identities are used by the search.
+function comBattleContext(){
+  const atk=game.attack, me=game.responseActorKey, them=me==='A'?'B':'A';
+  const p=playerByKey(me), op=other(p), units=game.A.battleArea.concat(game.B.battleArea);
+  const index=new Map(units.map((c,i)=>[c.uid,i]));
+  const attackers=attackParticipants(atk.attackerKey), target=findAnyCharacter(atk.targetUid);
+  const moves=atk.chainHistory, used=moves.filter(e=>e.src==='trap');
+  const resources=key=>usable(playerByKey(key))-used.filter(e=>e.actorKey===key).length;
+  return {
+    me,them,p,op,atk,units,index,attacking:atk.attackerKey===me,
+    own:units.map(x=>p.battleArea.includes(x)),
+    base:units.map(x=>x.level), mods:units.map(x=>atk.mods[x.uid]||0),
+    group:attackers.map(x=>index.get(x.uid)),target:index.get(atk.targetUid),
+    risk:comThreat(p,attackers,target), slots:openTacticSlotIndexes(p),
+    moves, ownResources:resources(me),enemyResources:resources(them),
+    ownWorth:p.battleArea.reduce((n,c)=>n+comUnitWorth(c),0),
+    enemyWorth:op.battleArea.reduce((n,c)=>n+comUnitWorth(c),0)
+  };
 }
-function comProjectedBattleTotals(){
-  var atk=game.attack,power={};
-  [game.A,game.B].forEach(function(p){p.battleArea.forEach(function(ch){power[ch.uid]=ch.level+(atk.mods[ch.uid]||0);});});
-  atk.chainHistory.forEach(function(entry){
-    if(entry.negated||entry.status!=='pending')return;
-    var id=Number(entry.payload?.targetUid),actor=playerByKey(entry.actorKey),op=other(actor);
-    if(entry.kind==='buff1'||entry.kind==='debuff1'||entry.kind==='levelDown'){
-      if(power[id]!=null)power[id]+=entry.kind==='buff1'?1:-1;
-    }else if(entry.kind==='namedShift'){
-      if(power[id]!=null)power[id]+=findChar(actor,id)?2:-2;
-    }else if(entry.kind==='buffAll1'||entry.kind==='debuffAll1'){
-      attackParticipants(entry.kind==='buffAll1'?entry.actorKey:playerKey(op)).forEach(function(ch){power[ch.uid]+=entry.kind==='buffAll1'?1:-1;});
-    }else if(entry.kind==='supportDefense'){
-      var helper=Number(entry.payload?.targetUid),recipient=Number(entry.payload?.recipientUid);
-      if(power[helper]!=null)power[helper]--;
-      if(power[recipient]!=null)power[recipient]++;
-    }else if(entry.kind==='lastStand'){
-      var own=attackParticipants(entry.actorKey),enemy=attackParticipants(playerKey(op));
-      if(own.length===1&&enemy.length>=2)power[own[0].uid]+=2;
+
+function comProject(ctx,extra=[]){
+  const {me,units,index,own,attacking,moves}=ctx;
+  const levels=ctx.base.slice(), mods=ctx.mods.slice();
+  let group=ctx.group.slice(), target=ctx.target;
+  // -1 means absent. A permanent zero still participates until the result
+  // except when 消えない裂傷 removes the card immediately.
+  const alive=i=>levels[i]>=0;
+  const power=i=>alive(i)?Math.max(0,levels[i]+mods[i]):0;
+  let restored=0, enemyRestored=0, economy=0, silenced=0;
+  let resources=ctx.ownResources, enemyResources=ctx.enemyResources;
+  for(const e of extra){
+    if(e.actorKey===me)resources--;
+    else enemyResources--;
+  }
+  let ownCount=ctx.p.battleArea.length, enemyCount=ctx.op.battleArea.length;
+  for(let i=moves.length+extra.length-1;i>=0;i--){
+    const e=i<moves.length?moves[i]:extra[i-moves.length];
+    if(e.negated||e.status!=='pending'||(silenced&(1<<i)))continue;
+    const a=e.actorKey===me, sign=a?1:-1, data=e.payload;
+    const id=index.get(data.targetUid);
+    switch(e.kind){
+      case 'negateTrap':
+        silenced|=1<<data.targetIndex;break;
+      case 'redirect':
+        if(alive(id))target=id;
+        break;
+      case 'splitAttack':
+        if(group.length>=3)group=group.filter(x=>x!==id);
+        break;
+      case 'buff1': case 'debuff1':
+        if(alive(id))mods[id]+=e.kind==='buff1'?1:-1;
+        break;
+      case 'namedShift':
+        if(alive(id)&&units[id].name===e.targetName)mods[id]+=own[id]===a?2:-2;
+        break;
+      case 'buffAll1': case 'debuffAll1': {
+        const boost=e.kind==='buffAll1';
+        if((a===attacking)===boost){
+          for(const j of group)mods[j]+=boost?1:-1;
+        }else if(alive(target))mods[target]+=boost?1:-1;
+        break;
+      }
+      case 'supportDefense': {
+        const to=index.get(data.recipientUid);
+        if(alive(id)&&alive(to)){mods[id]--;mods[to]++;}
+        break;
+      }
+      case 'lastStand':
+        if(group.length>=2 && alive(target))mods[target]+=2;
+        break;
+      case 'levelDown': case 'removePower1':
+        if(!alive(id))break;
+        levels[id]=Math.max(0,levels[id]-1);
+        if(e.kind==='removePower1'&&power(id)===0){
+          levels[id]=-1;
+          group=group.filter(x=>x!==id);
+          if(own[id])ownCount--;else enemyCount--;
+        }
+        break;
+      case 'revive': case 'reviveFromRetreat':
+        if(a){restored++;ownCount++;}else{enemyRestored++;enemyCount++;}
+        break;
+      case 'skipAttack':
+        if(a?ownCount<enemyCount:enemyCount<ownCount) economy+=sign*1.05;
+        break;
+      case 'lockZone': economy+=sign*.43;break;
+      case 'recycle':
+        if(a)resources++;else enemyResources++;
+        economy+=sign*.87;break;
+      case 'drawTactic2':
+        economy+=sign*.47*Math.min(2,(a?ctx.p:ctx.op).tacticDrawPool.length);
+        break;
+      case 'strategyShift': economy+=sign*.58;break;
+      case 'peek2': economy+=sign*.27;break;
     }
-  });
-  return {A:attackParticipants('A').reduce(function(sum,ch){return sum+Math.max(0,power[ch.uid]??ch.level);},0),B:attackParticipants('B').reduce(function(sum,ch){return sum+Math.max(0,power[ch.uid]??ch.level);},0)};
+  }
+  const attack=group.reduce((sum,i)=>sum+power(i),0), defense=power(target);
+  const failed=!group.length||!alive(target);
+  const margin=(attacking?1:-1)*(attack-defense);
+  const remaining=levels.slice();
+  if(!failed){
+    if(attack>defense)remaining[target]=-1;
+    else if(attack<defense){for(const i of group)remaining[i]=-1;}
+    else{
+      remaining[target]--;
+      if(group.length===1)remaining[group[0]]--;
+      else{
+        // The defender chooses the most valuable survivor, never a unit
+        // already doomed by a permanent reduction unless no other exists.
+        let victim=group[0];
+        for(const i of group)if(levels[i]>levels[victim])victim=i;
+        remaining[victim]=-1;
+      }
+    }
+  }
+  let ours=restored*1.75, theirs=enemyRestored*1.75;
+  for(let i=0;i<units.length;i++){
+    if(remaining[i]<=0)continue;
+    if(own[i])ours+=comUnitWorth(units[i],remaining[i]);
+    else theirs+=comUnitWorth(units[i],remaining[i]);
+  }
+  let terminal=0;
+  if(!ours&&!theirs)terminal=Math.sign(resources-enemyResources);
+  else if(!ours)terminal=-1;
+  else if(!theirs)terminal=1;
+  else if(!resources&&!enemyResources){
+    let diff=restored-enemyRestored;
+    remaining.forEach((lv,i)=>{diff+=(own[i]?1:-1)*Math.max(0,lv);});
+    terminal=Math.sign(diff);
+  }
+  const trade=ours-ctx.ownWorth+ctx.enemyWorth-theirs;
+  return {attack,defense,margin,failed,target,group,remaining,ours,theirs,terminal,
+    value:trade+economy+terminal*19,ended:!ours||!theirs||(!resources&&!enemyResources)};
 }
+
+// Value of holding a card for the next exchange. Also used for recycling,
+// returning a card to the deck and paying an attack-pass penalty.
+function comReserveValue(p,c){
+  const op=other(p);
+  if(c.type==='trap')return comTrapValue(c,p)/85;
+  switch(c.kind){
+    case 'namedShift': return p.battleArea.some(x=>x.name===c.targetName)?1.42:.03;
+    case 'buff1': return c.chain ? .86:1;
+    case 'debuff1': return .97;
+    case 'buffAll1': return p.battleArea.length>=2?1.24:1;
+    case 'debuffAll1': return op.battleArea.length>=2?1.32:1;
+    case 'lastStand': return op.battleArea.length>=2?1.15:.05;
+    case 'supportDefense': return p.battleArea.length>=2 ? .77:.09;
+    case 'redirect': return [p,op].some(s=>new Set(s.battleArea.map(x=>x.level)).size>1)?1.07:.08;
+    case 'revive': return p.retreat.some(x=>x.name)||p.battleArea.length>=2?1.47:.12;
+    case 'negateTrap': return op.trapZone.length ? .94:.02;
+    case 'recycle': return p.retreat.some(x=>x.type==='tactic')?1.13:.53;
+    case 'drawTactic2': return p.tacticDrawPool.length?1.18:.05;
+    case 'strategyShift': return p.tacticHand.length>=2 ? .65:.09;
+    default: return .2;
+  }
+}
+function comPlans(ctx,info,projection){
+  if(!responseCanActivate(info))return [];
+  const {me,p,op,atk,units,slots,attacking}=ctx;
+  const {card,src}=info, kind=card.kind, plans=[];
+  const team=projection.group.map(i=>units[i]);
+  const defender=units[projection.target];
+  const defenders=defender?[defender]:[];
+  const mine=attacking?team:defenders, enemy=attacking?defenders:team;
+  const reserve=comReserveValue(p,card);
+  function add(payload,priority=0){
+    if(src==='tactic')payload.zoneSlot=slots[0];
+    if(!validResponsePayload(info,payload))return;
+    plans.push({info,actorKey:me,kind,src,sourceCid:card.cid,targetName:card.targetName,
+      payload,status:'pending',cost:reserve*.34+(src==='tactic' ? .11:.025)-priority});
+  }
+  switch(kind){
+    case 'buff1': case 'debuff1':
+      for(const x of kind==='buff1'?mine:enemy)add({targetUid:x.uid});
+      break;
+    case 'namedShift':
+      for(const x of mine.concat(enemy))if(x.name===card.targetName)add({targetUid:x.uid},.07);
+      break;
+    case 'levelDown': case 'removePower1':
+      // A permanent wound can remove a bystander and end the game.
+      for(const x of op.battleArea)add({targetUid:x.uid});
+      break;
+    case 'splitAttack':
+      for(const x of attackParticipants(atk.attackerKey))add({targetUid:x.uid});
+      break;
+    case 'redirect':
+      for(const x of playerByKey(atk.defenderKey).battleArea)add({targetUid:x.uid});
+      break;
+    case 'supportDefense':
+      for(const x of p.battleArea)if(defender&&x!==defender)add({targetUid:x.uid,recipientUid:defender.uid});
+      break;
+    case 'revive': case 'reviveFromRetreat': {
+      const open=openBattleSlotIndexes(p,true), reserved=reservedReviveTargetUids(p);
+      const preferred=p.retreat.filter(c=>c.name&&!reserved.has(c.uid))
+        .sort((a,b)=>comSummonValue(b,p)-comSummonValue(a,p))[0];
+      if(open.length&&preferred)add({targetUid:preferred.uid,battleSlot:open[0]});
+      break;
+    }
+    case 'negateTrap':
+      atk.chainHistory.forEach((e,i)=>{
+        if(e.src==='trap'&&e.actorKey!==me&&e.status==='pending'&&!e.negated)add({targetIndex:i});
+      });
+      break;
+    case 'lockZone': {
+      const open=lockableZoneSlotIndexes(op);
+      if(open.length)add({lockSlot:open[0]},op.trapZone.length>=2 ? .18:0);
+      break;
+    }
+    case 'skipAttack':
+      if(!op.skipNextAttack)add({});
+      break;
+    case 'recycle': {
+      const best=p.retreat.filter(x=>x.type==='tactic')
+        .sort((a,b)=>comReserveValue(p,b)-comReserveValue(p,a))[0];
+      if(best&&comReserveValue(p,best)>.38)add({ids:[best.cid]},(comReserveValue(p,best)-1)*.32);
+      break;
+    }
+    case 'strategyShift': {
+      const reserved=comReservedTacticCids(p);
+      const worst=p.tacticHand.filter(x=>x!==card&&!reserved.has(x.cid))
+        .sort((a,b)=>comReserveValue(p,a)-comReserveValue(p,b))[0];
+      if(worst&&p.tacticDrawPool.length && comReserveValue(p,worst)<.78)add({ids:[worst.cid]});
+      break;
+    }
+    case 'peek2':
+      if(op.tacticHand.length>comKnown(p).length && p.tacticHand.length<=4)add({});
+      break;
+    default: add({});
+  }
+  return plans;
+}
+// Retained as a single-card evaluator for the legal-choice driver.
 function comResponsePlan(info){
-  var card=info.card,kind=card.kind,atk=game.attack,actor=playerByKey(game.responseActorKey),op=other(actor),actorKey=playerKey(actor),opKey=playerKey(op);
-  var own=attackParticipants(actorKey),enemy=attackParticipants(opKey),ownBoard=actor.battleArea.slice(),enemyBoard=op.battleArea.slice(),payload={},score=0,target,targets,index;
-  var projected=comProjectedBattleTotals(),ownTotal=projected[actorKey],enemyTotal=projected[opKey],needsPower=ownTotal<=enemyTotal;
-  if(info.src==='tactic'){
-    var openZoneSlots=openTacticSlotIndexes(actor);
-    if(!openZoneSlots.length)return null;
-    payload.zoneSlot=openZoneSlots[0];
+  const ctx=comBattleContext(), base=comProject(ctx);
+  const plans=comPlans(ctx,info,base);
+  let best=null;
+  for(const plan of plans){
+    plan.score=comProject(ctx,[plan]).value-base.value-plan.cost;
+    if(!best||plan.score>best.score)best=plan;
   }
-  if(kind==='buff1'){
-    target=strongestCharacter(own)||strongestCharacter(ownBoard);if(!target)return null;payload.targetUid=target.uid;score=needsPower?95:35;
-  }else if(kind==='debuff1'||kind==='levelDown'){
-    target=strongestCharacter(enemy)||strongestCharacter(enemyBoard);if(!target)return null;payload.targetUid=target.uid;score=needsPower?96:42;
-  }else if(kind==='buffAll1'||kind==='debuffAll1'){
-    if(!(kind==='buffAll1'?own.length:enemy.length))return null;score=needsPower?100:38;
-  }else if(kind==='namedShift'){
-    targets=own.filter(function(x){return x.name===card.targetName;});
-    target=strongestCharacter(targets);
-    if(!target){targets=enemy.filter(function(x){return x.name===card.targetName;});target=strongestCharacter(targets);}
-    if(!target)return null;payload.targetUid=target.uid;score=needsPower?110:45;
-  }else if(kind==='redirect'){
-    targets=playerByKey(atk.defenderKey).battleArea.filter(function(x){return x.uid!==atk.targetUid;});
-    if(!targets.length)return null;
-    target=atk.attackerKey===actorKey?weakestCharacter(targets):strongestCharacter(targets);
-    var oldTarget=findChar(playerByKey(atk.defenderKey),atk.targetUid);
-    if(!oldTarget || atk.attackerKey===actorKey && currentBattlePower(target)>=currentBattlePower(oldTarget) || atk.defenderKey===actorKey && currentBattlePower(target)<=currentBattlePower(oldTarget))return null;
-    payload.targetUid=target.uid;score=needsPower?78:55;
-  }else if(kind==='revive'){
-    var reviveSlots=openBattleSlotIndexes(actor,true);
-    if(!reviveSlots.length)return null;
-    var reservedReviveTargets=comReservedReviveTargetUids(actor);
-    target=strongestCharacter(actor.retreat.filter(function(x){return x.name&&!reservedReviveTargets.has(Number(x.uid));}));
-    if(!target)return null;payload.targetUid=target.uid;payload.battleSlot=reviveSlots[0];score=70;
-  }else if(kind==='reviveFromRetreat'){
-    var trapReviveSlots=openBattleSlotIndexes(actor,true);
-    if(!trapReviveSlots.length)return null;
-    var reservedTrapReviveTargets=comReservedReviveTargetUids(actor);
-    target=strongestCharacter(actor.retreat.filter(function(x){return (x.type==='character'||x.name)&&!reservedTrapReviveTargets.has(Number(x.uid));}));
-    if(!target)return null;payload.targetUid=target.uid;payload.battleSlot=trapReviveSlots[0];score=74;
-  }else if(kind==='peek2'){
-    if(!op.tacticHand.length)return null;score=needsPower?12:40;
-  }else if(kind==='drawTactic2'){
-    if(!actor.tacticDrawPool.length)return null;score=actor.tacticHand.length<=3?82:46;
-  }else if(kind==='recycle'){
-    target=actor.retreat.find(function(x){return x.type==='tactic';});
-    if(!target)return null;payload.ids=[target.cid];score=needsPower?18:55;
-  }else if(kind==='strategyShift'){
-    var reservedTactics=comReservedTacticCids(actor);
-    var shiftCandidates=actor.tacticHand.filter(function(x){return x.cid!==card.cid&&!reservedTactics.has(Number(x.cid));});
-    target=shiftCandidates.find(function(x){return !x.chain;})||shiftCandidates[0];
-    if(!target)return null;payload.ids=[target.cid];score=48;
-  }else if(kind==='negateTrap'){
-    for(index=atk.chainHistory.length-1;index>=0;index--){
-      var entry=atk.chainHistory[index];
-      if(entry.src==='trap'&&entry.actorKey!==actorKey&&entry.status==='pending'&&!entry.negated)break;
+  return best;
+}
+
+// Estimate a counter from public evidence. A revealed counter carries more
+// weight than a guess. The opponent's hand and draw order are never sampled.
+function comCounterRisk(ctx,result,line){
+  if(!ctx.risk.canRespond||result.failed||line.at(-1)?.kind==='forceEnd')return 0;
+  const {atk,op,them,attacking,units,risk}=ctx;
+  if(atk.consecutivePasses>0&&!line.length&&game.state!=='chain')return 0;
+  const known=comKnown(ctx.p), unseen=Math.max(0,op.tacticHand.length-known.length);
+  const helpers=attacking?[units[result.target]]:result.group.map(i=>units[i]);
+  let worst=0;
+  function counter(kind,payload,confidence,targetName){
+    if(confidence<=0)return;
+    const reply={actorKey:them,status:'pending',kind,targetName,payload};
+    const after=comProject(ctx,line.concat(reply));
+    const damage=Math.min(5,Math.max(0,result.value-after.value));
+    worst=Math.max(worst,damage*confidence);
+  }
+  if(risk.spaces && op.tacticHand.length){
+    for(const c of known){
+      if(c.kind==='namedShift'){
+        const x=helpers.find(x=>x.name===c.targetName);
+        if(x)counter(c.kind,{targetUid:x.uid},.83,c.targetName);
+      }
+      if(c.kind==='lastStand'&&attacking&&result.group.length>1)counter(c.kind,{},.83);
+      if(c.kind==='buffAll1'||c.kind==='debuffAll1')counter(c.kind,{},.8);
     }
-    if(index<0)return null;payload.targetIndex=index;score=92;
-  }else if(kind==='splitAttack'){
-    if(atk.defenderKey!==actorKey||attackParticipants(atk.attackerKey).length<3)return null;
-    target=strongestCharacter(attackParticipants(atk.attackerKey));payload.targetUid=target.uid;score=105;
-  }else if(kind==='supportDefense'){
-    if(atk.defenderKey!==actorKey)return null;
-    target=strongestCharacter(actor.battleArea.filter(function(x){return x.uid!==atk.targetUid&&currentBattlePower(x)>0;}));
-    if(!target)return null;payload.targetUid=target.uid;payload.recipientUid=atk.targetUid;score=needsPower?98:40;
-  }else if(kind==='lastStand'){
-    if(own.length!==1||enemy.length<2)return null;score=needsPower?108:45;
-  }else if(kind==='removePower1'){
-    var activePowerOne=enemy.filter(function(x){return currentBattlePower(x)<=1;});
-    target=strongestCharacter(activePowerOne)||strongestCharacter(enemyBoard.filter(function(x){return currentBattlePower(x)<=1;}));
-    if(!target)return null;payload.targetUid=target.uid;score=112;
-  }else if(kind==='forceEnd'){
-    score=ownTotal>enemyTotal?115:28;
-  }else if(kind==='lockZone'){
-    var lockTargets=lockableZoneSlotIndexes(op);
-    if(!lockTargets.length)return null;
-    payload.lockSlot=lockTargets[0];score=needsPower?15:65;
-  }else if(kind==='skipAttack'){
-    if(op.skipNextAttack||!op.battleArea.length||actor.battleArea.length>=op.battleArea.length)return null;
-    score=needsPower?12:62;
-  }else{
-    score=45;
+    const chance=known.some(c=>c.kind==='buff1'&&!c.chain) ? .75:Math.min(.47,unseen*.14);
+    if(helpers.length)counter('buff1',{targetUid:helpers[0].uid},chance);
+    if(attacking && result.group.length>1 && unseen && !op.retreat.concat(op.tempPlayed).some(c=>c.kind==='debuffAll1'))
+      counter('debuffAll1',{},Math.min(.37,unseen*.105));
+    if(attacking&&op.battleArea.length>1){
+      const next=op.battleArea.filter(c=>c.uid!==atk.targetUid).sort((a,b)=>b.level-a.level)[0];
+      if(next&&next.level>units[result.target].level)
+        counter('redirect',{targetUid:next.uid},known.some(c=>c.kind==='redirect') ? .82:unseen ? .21:0);
+    }
   }
-  return {info:info,payload:payload,score:score+Math.random()*4};
+  if(risk.hidden){
+    const id=attacking?result.group[0]:result.target;
+    counter('levelDown',{targetUid:units[id].uid},Math.min(.35,risk.hidden*.14));
+  }
+  return worst;
+}
+function comChooseResponse(){
+  const ctx=comBattleContext(), {p,atk,me,slots}=ctx;
+  const base=comProject(ctx), continuous=game.state==='chain';
+  const reserved=comReservedTacticCids(p);
+  const hand=p.trapZone.concat(p.tacticHand).filter(c=>c.type==='trap'
+    ? !atk.usedTraps.has(c.cid) : !reserved.has(c.cid)&&slots.length>0);
+  const options=[];
+  for(const card of hand){
+    const info={src:card.type,card};
+    if(!!card.chain===continuous){
+      options.push(...comPlans(ctx,info,base));
+    }else if(!continuous && card.chain){
+      // Only chain-only cards can follow our play without an opponent reply.
+      const ids=ctx.attacking?base.group:[base.target];
+      const targets=card.kind==='forceEnd'?[{}]:ids.map(i=>({targetUid:ctx.units[i].uid}));
+      for(const payload of targets)options.push({actorKey:me,info,sourceCid:card.cid,src:card.type,
+        status:'pending',kind:card.kind,payload,cost:card.kind==='forceEnd' ? .29:.42});
+    }
+  }
+  if(!options.length)return null;
+  function evaluate(line){
+    const r=comProject(ctx,line);
+    const last=line.at(-1), ends=last?.kind==='forceEnd';
+    const cost=line.reduce((sum,a)=>sum+a.cost,0);
+    const risk=comCounterRisk(ctx,r,line);
+    // Do not turn a hypothetical reply into an excuse to burn an entire
+    // hand. Reward closing a winning chain and buying the next draw.
+    const spent=line.filter(a=>a.src==='tactic').length;
+    const nextDraw=p.tacticDrawPool.length&&p.tacticHand.length>3&&p.tacticHand.length-spent<=3;
+    const pressure=r.failed||r.ended?0:Math.min(0,r.margin)*.095;
+    let score=r.value-cost-risk+pressure+(nextDraw ? .14:0);
+    if(ends && ctx.risk.canRespond && r.margin>0 && !r.failed)score+=r.terminal>0 ? .7:.43;
+    if(ends && r.margin<0 && !r.failed)score-=.6;
+    if(spent===slots.length && spent && !ends && !r.ended)score-=.1;
+    return {line,r,score,used:spent};
+  }
+  const pass=evaluate([]);
+  let best=pass, frontier=[pass], visits=0;
+  // Bounded beam search across the remaining slots. Further ordinary cards
+  // model a pass by the opponent. Replan after each actual play, even a pass.
+  for(let depth=0;depth<3&&frontier.length;depth++){
+    const next=[];
+    for(const node of frontier){
+      const prev=node.line.at(-1);
+      for(const move of options){
+        if(!prev && !!move.info.card.chain!==continuous)continue;
+        if(prev && continuous && !move.info.card.chain)continue;
+        if(move.src==='tactic'&&node.used>=slots.length)continue;
+        if(node.line.some(a=>a.sourceCid===move.sourceCid ||
+          (a.kind==='strategyShift'&&a.payload.ids.includes(move.sourceCid)) ||
+          (move.kind==='strategyShift'&&move.payload.ids.includes(a.sourceCid))))continue;
+        // Multiple revivals require fresh slot/target reservations. Defer
+        // the next one to the next real decision.
+        if(move.payload.battleSlot!=null && node.line.some(a=>a.payload.battleSlot!=null))continue;
+        const pick=evaluate(node.line.concat(move));
+        if(pick.score>best.score+.001)best=pick;
+        if(move.kind!=='forceEnd' && !pick.r.failed &&
+           (pick.r.margin<=0||pick.r.terminal<0||pick.r.ours===0))next.push(pick);
+        if(++visits>=112)break;
+      }
+      if(visits>=112)break;
+    }
+    if(visits>=112 || best.r.terminal>0)break;
+    next.sort((a,b)=>b.score-a.score||b.r.margin-a.r.margin);
+    frontier=next.slice(0,5);
+  }
+  if(best!==pass && best.score>pass.score+.035){
+    return best.line[0];
+  }
+  return null;
 }
 function comResponseStep(){
-  var isChain=game.state==='chain',actor=playerByKey(game.responseActorKey),atk=game.attack,open=tacticSlotsOpen(actor);
-  var reservedTactics=comReservedTacticCids(actor);
-  var cards=cardsInTypeOrder(actor.trapZone.concat(actor.tacticHand)).filter(function(x){
-    if(!!x.chain!==isChain)return false;
-    if(x.type==='trap')return !atk.usedTraps.has(x.cid);
-    return open>0&&!reservedTactics.has(Number(x.cid));
-  });
-  var plans=cards.map(function(x){return comResponsePlan({src:x.type==='trap'?'trap':'tactic',card:x});}).filter(Boolean).sort(function(a,b){return b.score-a.score;});
-  var projected=comProjectedBattleTotals(),ownTotal=projected[playerKey(actor)],enemyTotal=projected[playerKey(other(actor))];
-  var threshold=isChain?50:(ownTotal<=enemyTotal?30:56);
-  if(!plans.length||plans[0].score<threshold){
-    if(isChain)endChain();else responsePass();
-    return;
+  const plan=comChooseResponse();
+  if(plan){
+    clearChoice();
+    choice().responseCard=plan.info.card.cid;
+    if(consumeResponse(plan.info,plan.payload)){
+      finishResponsePlay(plan.kind);return;
+    }
   }
-  var plan=plans[0];
-  clearChoice();
-  choice().responseCard=plan.info.card.cid;
-  if(consumeResponse(plan.info,plan.payload)) finishResponsePlay(plan.info.card.kind);
-  else if(isChain)endChain();else responsePass();
+  if(game.state==='chain')endChain();else responsePass();
 }
 function comResolutionStep(){
   var atk=game.attack;
@@ -1717,8 +2129,10 @@ function comResolutionStep(){
     var entry=atk.chainHistory[atk.pendingPeekIndex];
     if(game.mode!=='auto' && entry.actorKey!=='B')return;
     var op=other(playerByKey(entry.actorKey)),max=Math.min(2,op.tacticHand.length);
+    const known=new Set(comKnown(playerByKey(entry.actorKey)).map(c=>c.cid));
+    const backs=op.tacticHand.map(c=>c.cid).sort((a,b)=>Number(known.has(a))-Number(known.has(b)));
     clearChoice();
-    choice().effect=new Set(op.tacticHand.slice(0,max).map(function(x){return x.cid;}));
+    choice().effect=new Set(backs.slice(0,max));
     resolvePeekSelection();
   }else if(atk.resolutionIndex>=0){
     resolveNextEffect();
@@ -1727,7 +2141,7 @@ function comResolutionStep(){
   }
 }
 function comPenaltyStep(){
-  var p=playerByKey(game.penalty.playerKey),resources=cardsInTypeOrder(p.trapZone.concat(p.tacticHand));
+  var p=playerByKey(game.penalty.playerKey),resources=p.trapZone.concat(p.tacticHand).sort((a,b)=>comReserveValue(p,b)-comReserveValue(p,a));
   var need=Math.min(game.penalty.count,resources.length);
   clearChoice();
   choice().penalty=new Set((need?resources.slice(-need):[]).map(function(x){return x.cid;}));
@@ -1747,7 +2161,7 @@ function resolveTieVictim(uid){
   finishAttack();
 }
 function comTieChoiceStep(){
-  var target=strongestCharacter(attackParticipants(game.attack.attackerKey));
+  var target=attackParticipants(game.attack.attackerKey).sort((a,b)=>b.level-a.level)[0];
   if(target)resolveTieVictim(target.uid);
 }
 function beginTurn(p){
@@ -2506,6 +2920,7 @@ function consumeResponse(info,payload){
   };
   chainEntry.chainNumber=game.attack.chainHistory.length+1;
   chainEntry.targetText=chainTargetDescription(chainEntry);
+  if(info.src==='tactic')comForget(other(actor),info.card.cid);
   game.attack.chainHistory.push(chainEntry);
   if(!game.attack.displayHistory) game.attack.displayHistory=[];
   game.attack.displayHistory.push({type:'card',entry:chainEntry,chainNumber:chainEntry.chainNumber});
@@ -2692,6 +3107,7 @@ function applyQueuedEffect(entry){
     var shiftCid=Number((payload.ids||[])[0]);
     var shifted=takeCard(actor.tacticHand,shiftCid);
     if(!shifted) return 'デッキの下へ戻す戦術カードが手札にないため不発';
+    comForget(op,shifted.cid);
     actor.tacticDrawPool.push(shifted);
     var shiftedDraw=actor.tacticDrawPool.splice(0,Math.min(2,actor.tacticDrawPool.length));
     shiftedDraw.forEach(function(x){actor.tacticHand.push(x);});
@@ -2807,6 +3223,16 @@ function resolvePeekSelection(){
   if(ids.length!==max) return;
   entry.payload.ids=ids;
   entry.payload.revealedLabels=ids.map(function(cid){var x=findCard(op.tacticHand,cid);return x?label(x):null;}).filter(Boolean);
+  const viewer=playerByKey(entry.actorKey);
+  if(game.mode==='auto'||entry.actorKey==='B'){
+    for(const cid of ids){
+      const seen=findCard(op.tacticHand,cid);
+      if(!seen)continue;
+      comForget(viewer,cid);
+      if(!viewer.comIntel)viewer.comIntel=[];
+      viewer.comIntel.push({cid:seen.cid,kind:seen.kind,targetName:seen.targetName,chain:seen.chain});
+    }
+  }
   entry.payload.selectionFinalized=true;
   entry.targetText=chainTargetDescription(entry);
   var index=atk.pendingPeekIndex;
@@ -2998,6 +3424,7 @@ function resolvePenalty(){
   });
   log(p.name + '：パスペナルティで' + ids.length + '枚を除外');
   var next=playerByKey(game.penalty.nextKey);
+  ids.forEach(id=>comForget(other(p),id));
   game.penalty=null;
   if(checkEnd()) return;
   beginTurn(next);

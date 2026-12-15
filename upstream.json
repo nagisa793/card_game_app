@@ -3,7 +3,7 @@
   "branch": "main",
   "directory": "dist",
   "conversation": "https://chatgpt.com/c/6ab78e2c-c9b8-83ee-b364-86e13250d939",
-  "commit": "bbe3a755e7959dec1add3a22b9ddd79978d512fe",
+  "commit": "bf4c52c628b2b9207901b88c5ffe7d88d1ac329a",
   "webVersion": 102,
   "files": {
     "assets/arena-panorama-v101.webp": "3a8babfa7870ff4544e5e18442eb961f9d92deb521df81e2de6b62ed1bbc3c42",
@@ -54,7 +54,7 @@
     "src/boot.js": "ed4db59559f9c86e1db4fda8f4b3066873ee39f6fee1bda8863b42c80926635a",
     "src/character-art.js": "032697293fa8f4823f69838eccb837fa3f81c18b09547224e920bf32595498fa",
     "src/decision-ui.js": "d07a6c71c560c4c698c0d29ac206f0897d37736898b84e2f3e3aabe73876f001",
-    "src/engine.js": "2d15c3aefcfd424e2af9165920b7ca776346c40ae5467466b888901bf3df02c0",
+    "src/engine.js": "b48e8cf555879fb36171b463bf9007f0f6344a3802fafc9fdeee2452617d6f1a",
     "src/interface.css": "9c6dbb243845db4e69e079aeab288d3dfca050f03932bbb5d881daa964695d82",
     "src/legacy.css": "7eb8c4d960f25e8a9eff4fc55794adf7b34d018036c7f2626f3345a99a258187",
     "src/main.js": "9bcfd83c2a0b17c82f9a71e879aa8ffe1048669f76e05b637d74808fcc045482",
